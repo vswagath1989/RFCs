@@ -6,11 +6,11 @@
 
 This RFC proposes sparse kernels for the MoE (sparse FFN) block on Spyre, using Gemma4 26B-A4B as the target model.
 
-* **Chunked prefill:** each expert computes only on the tokens routed to it, instead of every expert computing on every token. The chunk size is chosen so that each expert gets about 512 tokens on average (`Tq = 512·E/K` = 8192). Each expert's tokens are processed in 512-token tiles in a dynamic loop. A tile with fewer than 512 real tokens is padded with dummy tokens.
+* **Chunked prefill:** each expert computes only on the tokens routed to it, instead of every expert computing on every token. The chunk size is chosen so that each expert gets about 512 tokens on average (`Tq = 512·E/K` = 8192). Each expert's tokens are cut into 512-token tiles, and a tile with fewer than 512 real tokens is padded with dummy tokens. The router packs the tiles of all experts into one tile list, and a single dynamic loop runs `g` tiles per step as one batched expert FFN (`g` is fixed at compile time, e.g. 4).
 * **Decode:** there is no per-token loop. The whole batch runs through each *selected* expert in a dynamic loop over the `E_sel` distinct experts chosen anywhere in the batch, so each selected expert's weights are fetched once.
 * **Shared experts** run on all tokens in both phases.
 * The router needs two **new ops** (`non_zero_pos_to_idx`, `count_non_zero_div_ceil`) and changes to two existing ones.
-* **Router list build (revised):** the per-expert token lists are built from the token view directly. Only the `Tq·K` real (token, expert) entries are scattered (65,536 sticks instead of 1,048,576), into an expert-major list, with no sink writes and no per-expert weight scatter. This removes the router's main bottleneck, the `Tq·E` scatters (A16a/A16b of the earlier revision), and makes the router about 4–6× faster per prefill chunk of `Tq` tokens (see [Router cost](#router-cost)). It adds no new op.
+* **Router list build (revised):** the per-expert token lists are built from the token view directly. Only the `Tq·K` real (token, expert) entries are scattered (65,536 sticks instead of 1,048,576), into one packed tile list, with no sink writes and no per-expert weight scatter. This removes the router's main bottleneck, the `Tq·E` scatters (A16a/A16b of the earlier revision), and makes the router about 4–6× faster per prefill chunk of `Tq` tokens (see [Router cost](#router-cost)). It adds no new op.
 
 Across devices, the block uses tensor parallelism: each device holds a `1/D` slice of every expert's intermediate dim, and an AllReduce at the end combines the partial outputs.
 
@@ -22,7 +22,7 @@ The current decode path loops over `B·K` (token, expert) pairs and runs one GEM
 
 This RFC removes both inefficiencies:
 
-* **Prefill:** with the chunk sized so `Tqe = K/E·Tq ≈ 512`, each per-expert GEMM has arithmetic intensity ≈ 512 flop/byte at df16 (`6·512·dmodel·dff_e` FLOP over `6·dmodel·dff_e` bytes), close to Spyre's balance point (to be confirmed). Only `K/E` of the dense work is done. Padding to `G = 512` adds fewer than `G` dummy tokens per expert, so the computed token count stays below `Tq·K + G·E`: at most **2×** the ideal at `Tqe = 512`, versus 16× for dense.
+* **Prefill:** with the chunk sized so `Tqe = K/E·Tq ≈ 512`, each per-expert GEMM has arithmetic intensity ≈ 512 flop/byte at df16 (`6·512·dmodel·dff_e` FLOP over `6·dmodel·dff_e` bytes), close to Spyre's balance point (to be confirmed). Only `K/E` of the dense work is done. Padding to `G = 512` adds fewer than `G` dummy tokens per expert, and the last loop step fewer than `g` all-pad tiles, so the computed token count stays below `Tq·K + G·(E + g − 1)`: at most about **2×** the ideal at `Tqe = 512`, versus 16× for dense. Running `g` tiles per step makes each step's matmul `g` times bulkier, which splits more evenly across cores.
 * **Decode:** each selected expert's weights are fetched **once** (`E_sel ≤ min(E, B·K)` fetches). A `B`-row GEMM costs about the same as a GEMV when memory-bound. The extra FLOPs (`B·E_sel` instead of `B·K` token-expert rows) are negligible at `B ≤ 32`.
 
 ## **Proposed Implementation**
@@ -48,7 +48,10 @@ This RFC removes both inefficiencies:
 | `Tqe` | `= K/E · Tq`, average tokens routed to one expert in a chunk — target **512** |
 | `G` | token granularity of per-expert compute — **512** |
 | `cnt[e]` | tokens actually routed to expert `e` in this chunk (`Σ_e cnt[e] = Tq·K`) |
-| `nc[e]` | `= max(1, ⌈cnt[e]/G⌉)`, 512-token tiles for expert `e` — **dynamic** loop bound, always ≥ 1 |
+| `nt[e]` | `= ⌈cnt[e]/G⌉`, 512-token tiles of expert `e` (0 for an expert with no tokens) |
+| `T` | `= Σ_e nt[e]`, tiles in the chunk, `≤ Tq·K/G + E` |
+| `g` | tiles per loop step, run as one batched expert FFN — fixed at compile time, e.g. **4** |
+| `n_steps` | `= ⌈T/g⌉`, steps of the expert loop — **dynamic** loop bound, ≥ 1 |
 | `B` | decode batch — target **1–32** |
 | `E_sel` | distinct experts selected across the decode batch, `≤ min(E, B·K)` — **dynamic** loop bound (from B13b) |
 
@@ -66,21 +69,23 @@ Every tensor has one **stick dim**: the axis along which contiguous groups of `S
 
 ### Path A — Chunked prefill (selected tokens per expert)
 
-Each expert computes only on the tokens routed to it. Its routed tokens are processed in tiles of `G = 512`. For each tile:
+Each expert computes only on the tokens routed to it. Its routed tokens are cut into tiles of `G = 512`, and the router packs the tiles of all experts into one tile list, expert after expert. One dynamic loop then runs `g` tiles per step, in slots `k = 0 .. g-1`. Each step:
 
-1. Gather the tile's input rows.
-2. Run the expert FFN.
-3. Gather the same rows of a partial-output buffer `moe_out[Tq+1,dmodel]`.
-4. Add, and scatter back.
+1. Gathers the input rows of its `g` tiles.
+2. Runs the expert FFN of each tile as one batched matmul over the `g` slots, each slot with the weights of its tile's expert.
+3. Gathers the same rows of the slot's partial-output buffer, `moe_out[k]` of `moe_out[g,Tq+1,dmodel]`.
+4. Adds, and scatters back.
 
-A tile with fewer than 512 real tokens is padded with **dummy tokens**. These read a zero pad row appended to the input and write to a sink row in `moe_out`, so their results are discarded. An expert with `cnt[e] = 0` still runs one all-dummy tile, because A12 gives 1 tile for a count of 0. Every loop count is therefore ≥ 1, at the cost of at most one extra weight fetch per unused expert. After the routed experts, the shared expert(s) run on all `Tq` tokens and add into the same buffer.
+Two tiles of one step can hold the same token, since a token picks `K` experts, so each slot accumulates into its own buffer, and the `g` buffers are summed after the loop. A tile with fewer than 512 real tokens is padded with **dummy tokens**. These read a zero pad row appended to the input and write to a sink row of the slot's `moe_out`, so their results are discarded. An expert with no tokens has no tile, and the last step is filled up with all-dummy tiles (fewer than `g`). After the routed experts, the shared expert(s) run on all `Tq` tokens and add into the summed buffer.
 
-The router turns the dense `[Tq,E]` routing weights into per-expert packed token lists:
+With `g = 1` the loop runs the same tiles as a loop over experts and their tiles; the difference is that each step reads its expert's weights by the expert id in the tile list.
 
-* `non_zero_pos_to_idx` gives each (token, expert) entry its slot in the expert's list. Adding a constant per-expert base turns the slot into the entry's address in one expert-major list.
+The router turns the dense `[Tq,E]` routing weights into one packed tile list of token ids:
+
+* `non_zero_pos_to_idx` gives each (token, expert) entry its slot in the expert's list. A second, small `non_zero_pos_to_idx` over the tile counts gives each tile its position in one packed tile list, and so each expert its first tile. Adding the expert's first slot (`G` × its first tile) turns the entry's slot into its address in the packed list.
 * `topk` over E keeps, for each token, the addresses of its K selected entries (a `[Tq,K]` list, the token view).
-* A scatter of only those `Tq·K` entries (A17b) packs the token ids into the per-expert lists. Unwritten slots keep the pad token from a bulk init.
-* In the expert loop, each tile's token ids address the gathers directly, and each token's routing weight is gathered by token id from a weight tensor with one stick per (token, expert).
+* A scatter of only those `Tq·K` entries (A17b) packs the token ids into the tile list. Unwritten slots keep the pad token from a bulk init. A second scatter, of one constant stick per tile, gives the expert id of every tile.
+* In the expert loop, step `s` takes the next `g` tiles of the list: their token ids address the gathers directly, and their expert ids address the weights. Each token's routing weight is gathered from a weight tensor with one stick per (expert, token).
 
 A step-by-step visual walkthrough of this router on a toy routing is in [the router walkthrough](5979-MoESparseComputeRouterWalkthrough.md).
 
@@ -88,7 +93,7 @@ A scatter or gather moves whole sticks, so an element placed on its own must occ
 
 Input: `x : [Tq, dmodel]`, stick dim `dmodel`
 
-Constants, precomputed: `tok_ids : [Tq, 1, 32]` int32, token id `t` replicated in its own stick (feeds the scatter A17b, broadcast over K); `seed : [1, E]` fp32 = `e·Tq` (A13)
+Constants, precomputed: `tok_ids : [Tq, 1, 32]` int32, token id `t` replicated in its own stick (feeds the scatter A17b, broadcast over K); `c_ids : [1, Tq/G, 32]` fp32, tile index `c` replicated in its own stick (A12b); `tile_eid : [E, Tq/G, 32]` int32, expert id `e` replicated in its own stick (feeds the scatter A17d); `slot_off : [g, 1]` int32 = `k·(Tq+1)` (A21o)
 
 **Router**
 
@@ -102,49 +107,63 @@ Constants, precomputed: `tok_ids : [Tq, 1, 32]` int32, token id `t` replicated i
 | A6 | `sum_nonstick` (dim=E) | `[Tq,E]` (A5) | `[Tq, 1]` | df16 | `Tq` | renormalize denominator |
 | A7 | `realdiv` | `[Tq,E]` (A5) ÷ `[Tq,1]` (A6) | `[Tq, E]` | df16 | `Tq` | renormalized routing weights |
 | A8 | `restickify` | `[Tq,E]` (A7) | `[Tq, E]` | df16 | `E` | stick dim `Tq`→`E`; brings `E` back into the stick |
-| A9 | `df16tofp32` | `[Tq,E]` (A8) | `[Tq, E]` | fp32 | `E` (32) | 32 `E` per stick. Output is **staggered** along `E`: each 64-wide df16 stick yields fp32 sticks holding `0..3, 8..11, …` then `4..7, 12..15, …`. fp32 is needed because slots and list addresses (up to `E·Tq`) aren't exact in df16 |
+| A9 | `df16tofp32` | `[Tq,E]` (A8) | `[Tq, E]` | fp32 | `E` (32) | 32 `E` per stick. Output is **staggered** along `E`: each 64-wide df16 stick yields fp32 sticks holding `0..3, 8..11, …` then `4..7, 12..15, …`. fp32 is needed because slots and list addresses (up to the list size, 133,120) aren't exact in df16 |
 | A10 | `unstagger_stick_ea` | `[Tq,E]` (A9) | `score [Tq, E]` | fp32 | `E` (32) | restores contiguous `E` order |
 | A11 | `non_zero_pos_to_idx` (dim=Tq, padval=−∞) **[NEW]** | `score[Tq,E]` (A10) | `run_pos [Tq, E]` | fp32 | `E` (32) | scans **across** sticks along `Tq`, independently per `E` lane. Non-zero entry → number of non-zeros before it in this `E` column (its slot in the expert's list); zero entry → `padval`. `padval` must be −∞ so that A13 cannot turn it into a valid address |
-| A12 | `count_non_zero_div_ceil` (dim=Tq, divisor=G) **[NEW]** | `score[Tq,E]` (A10) | `nc [1, E]` | fp32 | `E` (32) | counts non-zeros along `Tq` per `E` lane (`cnt[e]`), divides by `G` and rounds up: `nc[e] = max(1, ⌈cnt[e]/G⌉)`. **A count of 0 gives 1**, so `nc[e] ≥ 1` |
-| A13 | `add` | `run_pos` (A11), `seed[1,E]` (constant, broadcast over Tq) | `key [Tq, E]` | fp32 | `E` (32) | `key = e·Tq + slot`: the entry's address in the expert-major list `[E·Tq]`. −∞ stays −∞. Exact in fp32 (max `E·Tq` = 1,048,576 < 2²⁴) |
+| A12 | `count_non_zero_div_ceil` (dim=Tq, divisor=G) **[NEW]** | `score[Tq,E]` (A10) | `nt [1, E]` | fp32 | `E` (32) | counts non-zeros along `Tq` per `E` lane (`cnt[e]`), divides by `G` and rounds up: `nt[e] = ⌈cnt[e]/G⌉`, the expert's tiles. A count of 0 gives 0 tiles |
+| A12a | `restickify` | `nt[1,E]` (A12) | `[E, 1, 32]` | fp32 | dummy (32) | one stick per expert |
+| A12b | `lt` | `c_ids[1,Tq/G,32]` (constant, broadcast over E) < `[E,1,32]` (A12a, broadcast over Tq/G) | `tile_ind [E, Tq/G, 32]` | fp32 | dummy (32) | 1 for each tile that exists (`c < nt[e]`), 0 otherwise; one stick per tile candidate, 2,048 sticks |
+| A12c | `non_zero_pos_to_idx` (dims E, Tq/G in this order, padval = `E·Tq/G`) **[NEW]** | `tile_ind` (A12b) | `tile_pos [E, Tq/G, 32]` | fp32 | dummy (32) | scans **across** sticks, expert-major: each tile's position in the packed tile list. A candidate that is not a tile gets `E·Tq/G`, a sink row of `exp_list` (A17c) |
+| A12d | `count_non_zero_div_ceil` (dims E, Tq/G, divisor=g) **[NEW]** | `tile_ind` (A12b) | `n_steps [1, 32]` | fp32 | dummy (32) | `⌈T/g⌉`: the dynamic bound of the expert loop, as the first value of a stick. `T ≥ 1` since every token selects `K` experts |
+| A12e | `mul` (× G) | `tile_pos[:, 0]` (A12c, the experts' first tiles) | `[E, 32]` | fp32 | dummy (32) | the expert's first slot in the packed list. Experts with no tile get a value past the list; they have no entry to place |
+| A12f | `restickify` | `[E,32]` (A12e) | `seed [1, E]` | fp32 | `E` (32) | back to stick `E` for A13 |
+| A13 | `add` | `run_pos` (A11), `seed[1,E]` (A12f, broadcast over Tq) | `key [Tq, E]` | fp32 | `E` (32) | `key = seed[e] + slot`: the entry's address in the packed tile list. −∞ stays −∞. Exact in fp32 (below the list size, 133,120 < 2²⁴) |
 | A14 | `restickify` | `key[Tq,E]` (A13) | `[Tq, E]` | fp32 | `Tq` | stick dim `E`→`Tq`, as A3, so that A15 selects across sticks |
 | A15 | `topk` (values, K=8, dim=E) | `key[Tq,E]` (A14) | `addr_k [Tq, K]` | fp32 | `Tq` | each token has exactly K finite keys, so the top K are its selected entries; their order does not matter. This is the step from the token view to the expert view |
-| A17a | `init` (fill = `Tq`) | — | `tok_dst [E·Tq, 32]` | int32 | dummy (32) | expert-major list, capacity `Tq` per expert: slot `s` of expert `e` is row `e·Tq + s`. Every slot starts as the pad token, so slots past `cnt[e]` need no masking later. Best done as a broadcast copy of a `[1,32]` constant (one device kernel), about 2× faster than a runtime fill |
+| A17a | `init` (fill = `Tq`) | — | `tok_dst [Tq·K + (E+g)·G, 32]` | int32 | dummy (32) | packed tile list: expert `e`'s slot `s` is row `seed[e] + s`, and tile `j` of the list is rows `[j·G, (j+1)·G)`. `Tq·K + (E+g)·G` = 133,120 rows (16 MB) cover the real entries, each expert's last partial tile and the all-dummy tiles of the last step. Every slot starts as the pad token, so slots past `cnt[e]` need no masking later. Best done as a broadcast copy of a `[1,32]` constant (one device kernel), about 2× faster than a runtime fill |
 | A17bi | `idx2Addr` *(inserted by the backend)* | `addr_k[Tq,K]` (A15) | `[Tq, K]` | int32 (input fp32) | `Tq` | not emitted by the frontend: the backend converts `addr_k` in front of A17b. `Tq·K` = 65,536 entries, fp32 input (see [New and modified ops](#new-and-modified-ops)) |
-| A17b | `scatter` (token id) | `tok_ids[Tq,1,32]` (constant, broadcast over K), index `addr_k` (A15), dest A17a | `tok_dst [E·Tq, 32]` | int32 | dummy (32) | one stick store per real (token, expert) pair: **65,536 stores** (16× fewer than each earlier scatter), no sink writes. Replaces A14a, A15, A16a/b, A17a/b of the earlier version |
-| A17c | `restickify` | `nc[1,E]` (A12) | `[1, E, 32]` | fp32 | dummy (32) | one stick per expert; source of the `nc[e]` loop bound (as before) |
-| A17w | `restickify` | `w_pad[Tq+16,E]` (A8 with 16 zero rows appended; row `Tq` is the pad token's zero row) | `w_dummy [Tq+16, E, 64]` | df16 | dummy (64) | one replicated stick per (token, expert) weight, rows outermost. Suggestion: appending 16 rows rather than 1 keeps the work split evenly over all cores (with `Tq+1` rows the split falls back to few cores); rows past `Tq` are never read |
-| A18 | `zero_init` | — | `moe_out [Tq+1, dmodel]` | df16 | `dmodel` | partial-output space. Row `Tq` is a **sink** for dummy-slot writes |
+| A17b | `scatter` (token id) | `tok_ids[Tq,1,32]` (constant, broadcast over K), index `addr_k` (A15), dest A17a | `tok_dst [Tq·K + (E+g)·G, 32]` | int32 | dummy (32) | one stick store per real (token, expert) pair: **65,536 stores** (16× fewer than each earlier scatter), no sink writes. Replaces A14a, A15, A16a/b, A17a/b of the earlier version |
+| A17c | `init` (fill = 0) | — | `exp_list [E·Tq/G + 1, 32]` | int32 | dummy (32) | expert id per tile of the list. Rows past `T` keep expert 0: the all-dummy tiles of the last step read zero rows and write the sink, so any expert works. Row `E·Tq/G` is the sink for candidates that are not tiles |
+| A17di | `idx2Addr` *(inserted by the backend)* | `tile_pos[E,Tq/G,32]` (A12c) | `[E, Tq/G, 32]` | int32 (input fp32) | dummy (32) | not emitted by the frontend: the backend converts `tile_pos` in front of A17d. 2,048 entries, fp32 input |
+| A17d | `scatter` (expert id) | `tile_eid[E,Tq/G,32]` (constant), index `tile_pos` (A12c), dest A17c | `exp_list [E·Tq/G + 1, 32]` | int32 | dummy (32) | one stick store per tile candidate (2,048, 256 KB), as B16 in decode |
+| A17w | `restickify` | `w_pad[Tq+16,E]` (A8 with 16 zero rows appended; row `Tq` is the pad token's zero row) | `w_dummy [E, Tq+16, 64]` | df16 | dummy (64) | one replicated stick per (expert, token) weight, experts outermost, so the weights of one expert are rows `e·(Tq+16) + tok`. Suggestion: appending 16 rows rather than 1 keeps the work split evenly over all cores (with `Tq+1` rows the split falls back to few cores); rows past `Tq` are never read |
+| A18 | `zero_init` | — | `moe_out [g, Tq+1, dmodel]` | df16 | `dmodel` | partial-output space, one buffer per slot of the loop step. Row `Tq` of each buffer is a **sink** for dummy-slot writes |
 | A19 | `pad` | `x[Tq,dmodel]` (in) | `x_pad [Tq+1, dmodel]` | df16 | `dmodel` | appends 1 dummy token at row `Tq`, all zeros. Padded slots hold the pad token `Tq`, so the pad token must be zero: the bias-free FFN then outputs 0 and the sink row stays finite |
 
-Each tile's token ids go straight to the gathers and the scatter of the loop (A22, A28, A30, A32); the backend inserts the conversion of the tile's `G` ids in front of each of them.
+Each step's token ids, and the indexes derived from them, go straight to the gathers and the scatter of the loop (A22, A28, A30, A32), and its expert ids to the weight accesses (A23, A24, A27); the backend inserts the conversions in front of each of them.
 
 **Routed experts**
 
-`nc[e] = max(1, ⌈cnt[e]/G⌉) ≥ 1` (A12 → A17c). Tile slots run up to `nc[e]·G − 1 ≤ Tq − 1`, since `nc[e]·G ≤ Tq` (`cnt[e] ≤ Tq`, `Tq` is a multiple of `G`, and `G ≤ Tq`), so tiles never read past `Tq+1` rows. Slots from `cnt[e]` up to the end of the last tile hold the pad id `Tq`. Those dummy tokens read `x_pad[Tq]` and write `moe_out[Tq]` (the sink).
+`n_steps = ⌈T/g⌉ ≥ 1` (A12d). Step `s` runs tiles `s·g + k` of the list in slots `k = 0 .. g-1`: rows `[s·g·G, (s+1)·g·G)` of `tok_dst`, contiguous and stick-aligned since `G` is a multiple of the stick, and below the list size since `n_steps·g ≤ T + g − 1 ≤ Tq·K/G + E + g − 1`. Slots from `cnt[e]` up to the end of the expert's last tile, and all slots of the tiles past `T`, hold the pad id `Tq`. Those dummy tokens read `x_pad[Tq]` and write `moe_out[k][Tq]` (the slot's sink).
 
 | # | Op | Inputs | Output shape | Precision | Stick dim | Notes |
 |---|---|---|---|---|---|---|
-| — | **loop `e = 0 .. E-1`:** | | | | | |
-| — | &nbsp;&nbsp;**loop `c = 0 .. nc[e]-1` (dynamic):** | | | | | tile = slots `[c·G, (c+1)·G)` of expert `e`, i.e. rows `[e·Tq + c·G, +G)` of `tok_dst` (contiguous, stick-aligned since `G` is a multiple of the stick) |
-| A21t | `restickify` (lane 0) | `tok_dst[e·Tq + c·G : +G]` (A17b) | `tok [G]` | int32 | `G` | token ids of the tile; slots past `cnt[e]` already hold `Tq` (A17a). |
-| A22i | `idx2Addr` *(inserted by the backend)* (base = `x_pad`) | `tok [G]` (A21t), one tile | `[G]` (one tile) | int32 | `G` | token id → row address in `x_pad`, right in front of A22; not emitted by the frontend |
-| A22 | `gather` (input) | `x_pad[Tq+1,dmodel]` (A19), `tok` (A21t) | `exp_in [G, dmodel]` | df16 | `dmodel` | row gather — whole `dmodel` sticks per token |
-| A23 | `gate_proj` | `exp_in[G,dmodel]` (A22) × `W_gate[e][dmodel,dff_e]` | `[G, dff_e]` | df16 | `dff_e` | regular `512 × dmodel × dff_e` GEMM |
-| A24 | `up_proj` | `exp_in[G,dmodel]` (A22) × `W_up[e][dmodel,dff_e]` | `[G, dff_e]` | df16 | `dff_e` | weights for expert `e` reused across its `nc[e]` tiles |
-| A25 | `silu` | `[G,dff_e]` (A23) | `[G, dff_e]` | df16 | `dff_e` | on A23 only |
-| A26 | `mul` | `[G,dff_e]` (A25) × `[G,dff_e]` (A24) | `[G, dff_e]` | df16 | `dff_e` | `silu(gate) * up` |
-| A27 | `down_proj` | `[G,dff_e]` (A26) × `W_down[e][dff_e,dmodel]` | `[G, dmodel]` | df16 | `dmodel` | |
-| A28i | `idx2Addr` *(inserted by the backend)* (base = `w_dummy`) | `tok [G]` (A21t), one tile | `[G]` (one tile) | int32 | `G` | token id → address of `w_dummy[tok, e]`, right in front of A28; not emitted by the frontend |
-| A28 | `gather` (routing weight) | `w_dummy[Tq+16,E,64]` (A17w), `tok` (A21t) | `w_tile [G, 64]` | df16 | dummy (64) | `G` single sticks `w_dummy[tok, e]`: the token's weight for expert `e`, already replicated across the stick. |
-| A29 | `mul` | `[G,dmodel]` (A27) × `w_tile[G,64]` (A28) | `[G, dmodel]` | df16 | `dmodel` | one weight stick broadcast across each token's `dmodel` sticks |
-| A30i | `idx2Addr` *(inserted by the backend)* (base = `moe_out`) | `tok [G]` (A21t), one tile | `[G]` (one tile) | int32 | `G` | token id → row address in `moe_out`, right in front of A30; not emitted by the frontend |
-| A30 | `gather` (partial out) | `moe_out[Tq+1,dmodel]` (A18 / A32), `tok` (A21t) | `[G, dmodel]` | df16 | `dmodel` | same tokens as A22 |
-| A31 | `add` | `[G,dmodel]` (A29) + `[G,dmodel]` (A30) | `[G, dmodel]` | df16 | `dmodel` | |
-| A32i | `idx2Addr` *(inserted by the backend)* (base = `moe_out`) | `tok [G]` (A21t), one tile | `[G]` (one tile) | int32 | `G` | token id → row address in `moe_out`, right in front of A32; not emitted by the frontend |
-| A32 | `scatter` | `[G,dmodel]` (A31), `tok` (A21t) | `moe_out [Tq+1, dmodel]` (in place) | df16 | `dmodel` | write back to the same rows. Dummy slots all hit sink row `Tq` |
-| — | &nbsp;&nbsp;**end loop `c`** | | | | | |
-| — | **end loop `e`** | | | | | |
+| — | **loop `s = 0 .. n_steps-1` (dynamic):** | | | | | `g` tiles per step, tile `s·g + k` in slot `k` |
+| A21t | `restickify` (lane 0) | `tok_dst[s·g·G : +g·G]` (A17b) | `tok [g, G]` | int32 | `G` | token ids of the step's `g` tiles; slots past each expert's `cnt[e]` already hold `Tq` (A17a) |
+| A21e | `restickify` (lane 0) | `exp_list[s·g : +g]` (A17d) | `ex [g]` | int32 | `g` | expert id of each slot |
+| A21m | `mul` (× (Tq+16)) | `ex[g]` (A21e) | `[g, 1]` | int32 | — | first row of the slot's expert in `w_dummy` |
+| A21w | `add` | `tok[g,G]` (A21t) + `[g,1]` (A21m, broadcast over G) | `wid [g, G]` | int32 | `G` | row of `w_dummy` holding each token's weight for the slot's expert |
+| A21o | `add` | `tok[g,G]` (A21t) + `slot_off[g,1]` (constant, broadcast over G) | `oid [g, G]` | int32 | `G` | row of the slot's own `moe_out` buffer |
+| A22i | `idx2Addr` *(inserted by the backend)* (base = `x_pad`) | `tok [g,G]` (A21t), one step | `[g, G]` (one step) | int32 | `G` | token id → row address in `x_pad`, right in front of A22; not emitted by the frontend |
+| A22 | `gather` (input) | `x_pad[Tq+1,dmodel]` (A19), `tok` (A21t) | `exp_in [g, G, dmodel]` | df16 | `dmodel` | row gather — whole `dmodel` sticks per token |
+| A23i | `idx2Addr` *(inserted by the backend)* (base = `W_gate`) | `ex [g]` (A21e) | `[g]` | int32 | `g` | expert id → base address of that expert in `W_gate`, right in front of A23; not emitted by the frontend |
+| A23 | `gate_proj` | `exp_in[g,G,dmodel]` (A22) × `W_gate[E,dmodel,dff_e]`, `ex` (A21e) | `[g, G, dff_e]` | df16 | `dff_e` | `g` regular `512 × dmodel × dff_e` GEMMs as one batched matmul; slot `k` uses the weights of expert `ex[k]` (indirect access). **Needs tweak — see [New and modified ops](#new-and-modified-ops)** |
+| A24i | `idx2Addr` *(inserted by the backend)* (base = `W_up`) | `ex [g]` (A21e) | `[g]` | int32 | `g` | right in front of A24; not emitted by the frontend |
+| A24 | `up_proj` | `exp_in[g,G,dmodel]` (A22) × `W_up[E,dmodel,dff_e]`, `ex` (A21e) | `[g, G, dff_e]` | df16 | `dff_e` | as A23 |
+| A25 | `silu` | `[g,G,dff_e]` (A23) | `[g, G, dff_e]` | df16 | `dff_e` | on A23 only |
+| A26 | `mul` | `[g,G,dff_e]` (A25) × `[g,G,dff_e]` (A24) | `[g, G, dff_e]` | df16 | `dff_e` | `silu(gate) * up` |
+| A27i | `idx2Addr` *(inserted by the backend)* (base = `W_down`) | `ex [g]` (A21e) | `[g]` | int32 | `g` | right in front of A27; not emitted by the frontend |
+| A27 | `down_proj` | `[g,G,dff_e]` (A26) × `W_down[E,dff_e,dmodel]`, `ex` (A21e) | `[g, G, dmodel]` | df16 | `dmodel` | as A23 |
+| A28i | `idx2Addr` *(inserted by the backend)* (base = `w_dummy`) | `wid [g,G]` (A21w), one step | `[g, G]` (one step) | int32 | `G` | row → address of `w_dummy[ex[k], tok]`, right in front of A28; not emitted by the frontend |
+| A28 | `gather` (routing weight) | `w_dummy[E,Tq+16,64]` (A17w), `wid` (A21w) | `w_tile [g, G, 64]` | df16 | dummy (64) | `g·G` single sticks: each token's weight for its slot's expert, already replicated across the stick |
+| A29 | `mul` | `[g,G,dmodel]` (A27) × `w_tile[g,G,64]` (A28) | `[g, G, dmodel]` | df16 | `dmodel` | one weight stick broadcast across each token's `dmodel` sticks |
+| A30i | `idx2Addr` *(inserted by the backend)* (base = `moe_out`) | `oid [g,G]` (A21o), one step | `[g, G]` (one step) | int32 | `G` | row → row address in `moe_out`, right in front of A30; not emitted by the frontend |
+| A30 | `gather` (partial out) | `moe_out[g,Tq+1,dmodel]` (A18 / A32), `oid` (A21o) | `[g, G, dmodel]` | df16 | `dmodel` | same tokens as A22, each slot from its own buffer |
+| A31 | `add` | `[g,G,dmodel]` (A29) + `[g,G,dmodel]` (A30) | `[g, G, dmodel]` | df16 | `dmodel` | |
+| A32i | `idx2Addr` *(inserted by the backend)* (base = `moe_out`) | `oid [g,G]` (A21o), one step | `[g, G]` (one step) | int32 | `G` | row → row address in `moe_out`, right in front of A32; not emitted by the frontend |
+| A32 | `scatter` | `[g,G,dmodel]` (A31), `oid` (A21o) | `moe_out [g, Tq+1, dmodel]` (in place) | df16 | `dmodel` | write back to the same rows. Dummy slots all hit the sink row `Tq` of their buffer |
+| — | **end loop `s`** | | | | | |
+| A32s | `sum_nonstick` (dim=g) | `moe_out[g, 0:Tq, dmodel]` (A32) | `moe_sum [Tq, dmodel]` | df16 | `dmodel` | sums the slots' buffers; sink rows excluded |
 
 **Shared experts** — all `Tq` tokens
 
@@ -156,26 +175,26 @@ Each tile's token ids go straight to the gathers and the scatter of the loop (A2
 | A35 | `shared_silu` | `[Tq,dff_s]` (A33) | `[Tq, dff_s]` | df16 | `dff_s` | on A33 only |
 | A36 | `shared_mul` | `[Tq,dff_s]` (A35) × `[Tq,dff_s]` (A34) | `[Tq, dff_s]` | df16 | `dff_s` | |
 | A37 | `shared_down` | `[Tq,dff_s]` (A36) × `W_down_s[s][dff_s,dmodel]` | `[Tq, dmodel]` | df16 | `dmodel` | |
-| A38 | `add` | `moe_out[0:Tq,dmodel]` (A32) `+= [Tq,dmodel]` (A37) | **`[Tq, dmodel]`** (in place) | df16 | `dmodel` | every real token updated; sink row `Tq` excluded. After the last `s`: `moe_out[0:Tq]` is the final MoE block output |
+| A38 | `add` | `moe_sum[Tq,dmodel]` (A32s) `+= [Tq,dmodel]` (A37) | **`[Tq, dmodel]`** (in place) | df16 | `dmodel` | every real token updated. After the last `s`: `moe_sum` is the final MoE block output |
 | — | **end loop `s`** | | | | | |
 
 Weight stick dims: `W_router[dmodel,E]` → `E`; `W_gate/W_up[E,dmodel,dff_e]` → `dff_e`; `W_down[E,dff_e,dmodel]` → `dmodel`.
 
-A33–A37 do not depend on the router or the routed loop (only A38 touches `moe_out`), so they can run concurrently or interleave to fill bubbles — e.g. overlap with the router (A13–A17).
+A33–A37 do not depend on the router or the routed loop (only A38 touches `moe_sum`), so they can run concurrently or interleave to fill bubbles — e.g. overlap with the router (A12a–A17).
 
 #### Router cost
 
-Per prefill chunk (`Tq` = 8192 tokens, one MoE layer), at E = 128, K = 8. The routed-expert compute (A22–A32) is the same in both versions.
+Per prefill chunk (`Tq` = 8192 tokens, one MoE layer), at E = 128, K = 8. The routed-expert compute (A22–A32) is the same in both versions, apart from running `g` tiles per step.
 
-| | Earlier version (A14a–A21, A28) | Revised (A13–A17, A21t, A28) |
+| | Earlier version (A14a–A21, A28) | Revised (A12a–A17, A21t, A28) |
 |---|---|---|
 | Scattered sticks | 2 × 1,048,576 (A16a/b), 15/16 into the sink | 65,536 (A17b), none into a sink: 32× fewer |
-| Destination fills | 2 × 134 MB (A15) | 1 × 128 MB (A17a) |
-| Full-list restickifies | 2 × 134 MB (A17a/b) | none; each tile restickifies only its own `G` slots (A21t) |
-| Per tile | one restickify (A28) | one restickify (A21t) and one gather (A28) |
+| Destination fills | 2 × 134 MB (A15) | 1 × 16 MB (A17a), plus 256 KB for the tile experts (A17c) |
+| Full-list restickifies | 2 × 134 MB (A17a/b) | none; each step restickifies only its own `g·G` slots (A21t) |
+| Per tile | one restickify (A28) | one restickify (A21t) and one gather (A28), run for `g` tiles per step |
 | Router time per chunk | 1× | about 4–6× less |
 
-All ops used by the revised list build exist already (`add`, `restickify`, `topk`, `init`, `scatter`, `gather`); the only op-level changes are the ones listed below.
+All ops used by the revised list build exist already (`add`, `mul`, `lt`, `restickify`, `topk`, `init`, `scatter`, `gather`), apart from the two new ops it shares with the earlier version; the only op-level changes are the ones listed below.
 
 ### Path B — Decode (whole batch × selected experts)
 
@@ -272,7 +291,7 @@ In the op tables, read `dff_e` / `dff_s` as `dff_e/D` / `dff_s/D` per device.
 on each device d in parallel:
     route = router(x)                        # replicated: same result on every device
     out_d = zeros(T, dmodel)                 # T = Tq (prefill) or B (decode)
-    for e in experts(route):                 # prefill: all E, nc[e] tiles; decode: E_sel
+    for e in experts(route):                 # prefill: the tiles of all E, g per step; decode: E_sel
         t, w = tokens(route, e), weights(route, e)
         h = silu(x[t] @ W_gate[e][:, F_d]) * (x[t] @ W_up[e][:, F_d])   # [|t|, dff_e/D]
         out_d[t] += w * (h @ W_down[e][F_d, :])                         # partial over F_d
@@ -284,11 +303,13 @@ on each device d in parallel:
 
 ### New and modified ops
 
-1. Matmul (decode B19, B20, B23): indirect access into the weight tensor; a `[B × dmodel]` GEMM rather than a GEMV.
-2. `non_zero_pos_to_idx` (prefill A11, decode B13a): **new op**. One output: running position, with a dummy location for zero entries, passed as the op's `padval` parameter (prefill uses −∞, decode `E`). The op interface specifies a single scan dimension, which cannot be split across cores. The values written by the scatter come from a constant id tensor (`tok_ids` / `exp_ids`).
-3. `count_non_zero_div_ceil` (prefill A12, decode B13b): **new op**. Count non-zeros along the reduction dimension, divide by `G` and round up, with 0 → 1. Decode uses divisor 1.
-4. Index-to-address conversion: inserted by the backend in front of every gather, scatter and indirect access that takes an index tensor, so the frontend does not emit `idx2Addr`. The conversion must accept fp32 indices holding integer values (prefill `addr_k` from A15, decode `run_pos` from B13a); the other index tensors are int32.
-5. Dynamic loops with data-dependent loop count (prefill tile loop `nc[e]` from A17c, decode expert loop `E_sel` from B13b):
+1. Matmul with indirect access into the weight tensor:
+   - decode B19, B20, B23: the expert id selects the weights; a `[B × dmodel]` GEMM rather than a GEMV;
+   - prefill A23, A24, A27: a batched matmul over the `g` slots of a step, each slot with the weights of the expert id in `ex[k]`.
+2. `non_zero_pos_to_idx` (prefill A11, A12c, decode B13a): **new op**. One output: running position, with a dummy location for zero entries, passed as the op's `padval` parameter (prefill uses −∞ in A11 and `E·Tq/G` in A12c, decode `E`). The scan runs across sticks, independently per lane; A12c scans two dims, E then Tq/G, as one. The scan cannot be split across cores. The values written by the scatters come from constant id tensors (`tok_ids`, `tile_eid`, `exp_ids`).
+3. `count_non_zero_div_ceil` (prefill A12, A12d, decode B13b): **new op**. Count non-zeros along the reduction dimension(s), divide by the divisor and round up. Prefill A12 uses divisor `G`, A12d divisor `g`; decode uses divisor 1.
+4. Index-to-address conversion: inserted by the backend in front of every gather, scatter and indirect access that takes an index tensor, so the frontend does not emit `idx2Addr`. The conversion must accept fp32 indices holding integer values (prefill `addr_k` from A15 and `tile_pos` from A12c, decode `run_pos` from B13a); the other index tensors are int32.
+5. Dynamic loops with data-dependent loop count (prefill expert loop `n_steps` from A12d, decode expert loop `E_sel` from B13b):
    - a) SDSCbundle interface: `sdscbundle.load_value_at_address` reads the loop count from a tensor address, stored in FP32 as the first value of a stick, with `max_value` the largest count it can hold. Its result is the upper bound of the `scf.for`
    - b) Backend program looping where the loop count comes from a tensor read
 
@@ -298,7 +319,7 @@ on each device d in parallel:
 
 * MoE block latency for prefill (per chunk) and decode (per step), compared with the current dense prefill and per-pair decode paths.
 * Prefill: tokens actually computed per expert, compared with `Tq·K`. This measures padding overhead.
-* Prefill: router time, in particular the list build A13–A17 and the per-tile router work (A21t, A28).
+* Prefill: router time, in particular the list build A12a–A17 and the per-step router work (A21t–A21o, A28).
 * Decode: weight bytes fetched per step, compared with `E_sel · (per-expert weight size)`.
 
 ## **Alternatives**
